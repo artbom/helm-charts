@@ -1,6 +1,6 @@
 # freeradius
 
-![Version: 0.7.0](https://img.shields.io/badge/Version-0.7.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 3.2.8](https://img.shields.io/badge/AppVersion-3.2.8-informational?style=flat-square)
+![Version: 0.8.0](https://img.shields.io/badge/Version-0.8.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 3.2.8](https://img.shields.io/badge/AppVersion-3.2.8-informational?style=flat-square)
 
 FreeRADIUS Helm chart with HA, topology spread, and zero-downtime NLB draining support.
 
@@ -11,6 +11,7 @@ Designed for AWS EKS with an NLB (Network Load Balancer) in IP target mode. Ship
 - **Lifecycle `preStop` hook** — delays SIGTERM so the NLB can finish deregistering the pod before traffic stops
 - **ExternalSecret integration** — pulls all runtime credentials from AWS Secrets Manager via ESO
 - **ConfigMap-based config injection** — base and env-specific FreeRADIUS config files injected by an initContainer
+- **Optional StatefulSet with a volume per replica** — for state that must outlive the pod, such as a detail-file accounting buffer
 
 ## Values
 
@@ -22,6 +23,25 @@ Designed for AWS EKS with an NLB (Network Load Balancer) in IP target mode. Ship
 | nameOverride | string | `""` | Override chart name |
 | fullnameOverride | string | `""` | Override fully qualified app name |
 | imagePullSecrets | list | `[]` | Image pull secrets for private registries |
+
+### Workload
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| workload.kind | string | `"Deployment"` | `Deployment` or `StatefulSet`. See [Per-Replica Persistence](#per-replica-persistence) |
+| workload.podManagementPolicy | string | `"Parallel"` | StatefulSet only. `Parallel` starts and replaces pods without waiting for the previous ordinal to be Ready |
+
+### Persistence
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| persistence.enabled | bool | `false` | Give every replica its own PersistentVolumeClaim. Requires `workload.kind: StatefulSet` |
+| persistence.mountPath | string | `"/var/log/freeradius/radacct"` | Mount path in the freeradius container. The default is the stock `${radacctdir}`, where the `detail` module writes |
+| persistence.storageClassName | string | `""` | StorageClass for the claims (empty uses the cluster default) |
+| persistence.accessModes | list | `["ReadWriteOnce"]` | Access modes of each claim |
+| persistence.size | string | `"1Gi"` | Size of each claim |
+| persistence.annotations | object | `{}` | Annotations on each claim |
+| persistence.retentionPolicy | object | `{}` | StatefulSet `persistentVolumeClaimRetentionPolicy` (`whenDeleted` / `whenScaled`). Empty keeps the Kubernetes default, `Retain` |
 
 ### Image
 
@@ -222,6 +242,45 @@ mods-config--files--authorize → /etc/freeradius/mods-config/files/authorize
 ```
 
 Create the ConfigMap via Kustomize `configMapGenerator` with `disableNameSuffixHash: true`.
+
+---
+
+## Per-Replica Persistence
+
+By default the chart runs a Deployment and keeps nothing on disk. Some FreeRADIUS setups need files
+that outlive the pod. The usual one is decoupled accounting: the server writes each Accounting-Request
+to a `detail` file, answers the NAS at once, and a `detail` listener replays the file to SQL or REST
+(see the stock `sites-available/buffered-sql`). On an `emptyDir` the backlog is lost with the pod.
+
+Switch to a StatefulSet so every replica gets its own claim:
+
+```yaml
+workload:
+  kind: StatefulSet
+
+persistence:
+  enabled: true
+  storageClassName: gp3
+  size: 2Gi
+```
+
+This also creates a headless Service `<fullname>-headless`, which the StatefulSet requires. The
+RADIUS Service, PDB and NetworkPolicy select the same pods as before.
+
+Things to know before switching:
+
+- **Switching kind replaces every pod at once.** Helm deletes the Deployment and creates the
+  StatefulSet in the same upgrade, so RADIUS (auth included) is down until the new pods are Ready.
+  Plan it for a quiet window.
+- **Some fields are immutable.** Kubernetes refuses changes to `volumeClaimTemplates`,
+  `serviceName` and `podManagementPolicy` on an existing StatefulSet. To change `persistence.size`
+  or `storageClassName`, delete the StatefulSet with `--cascade=orphan` and upgrade again; the pods
+  and claims stay.
+- **EBS volumes are zonal.** A pod stays in the zone of its volume. Use a StorageClass with
+  `volumeBindingMode: WaitForFirstConsumer` so each volume is created where its pod is first
+  scheduled, which keeps zone topology spread working.
+- **Scaling down keeps the claims.** With the default `Retain` policy, the claim of a removed
+  ordinal stays, and its backlog is replayed only when that ordinal comes back.
 
 ----------------------------------------------
 Autogenerated from chart metadata using [helm-docs v1.14.2](https://github.com/norwoodj/helm-docs/releases/v1.14.2)

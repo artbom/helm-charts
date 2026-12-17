@@ -1,10 +1,25 @@
+{{- $statefulSet := eq .Values.workload.kind "StatefulSet" }}
+{{- if not (has .Values.workload.kind (list "Deployment" "StatefulSet")) }}
+{{- fail "workload.kind must be Deployment or StatefulSet" }}
+{{- end }}
+{{- if and .Values.persistence.enabled (not $statefulSet) }}
+{{- fail "persistence.enabled requires workload.kind: StatefulSet, so that every replica gets its own volume" }}
+{{- end }}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ .Values.workload.kind }}
 metadata:
   name: {{ include "freeradius.fullname" . }}
   labels:
     {{- include "freeradius.labels" . | nindent 4 }}
 spec:
+  {{- if $statefulSet }}
+  serviceName: {{ include "freeradius.headlessServiceName" . }}
+  podManagementPolicy: {{ .Values.workload.podManagementPolicy }}
+  {{- with .Values.persistence.retentionPolicy }}
+  persistentVolumeClaimRetentionPolicy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
   replicas: {{ .Values.replicaCount }}
   {{- if not (kindIs "invalid" .Values.revisionHistoryLimit) }}
   revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
@@ -130,6 +145,10 @@ spec:
           volumeMounts:
             - name: config-dir
               mountPath: /etc/freeradius
+            {{- if .Values.persistence.enabled }}
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -168,3 +187,24 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        {{- /* volumeClaimTemplates are immutable, so no label that changes with the chart version */}}
+        labels:
+          {{- include "freeradius.selectorLabels" . | nindent 10 }}
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- with .Values.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

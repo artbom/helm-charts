@@ -3,6 +3,30 @@ replicaCount: 2
 # -- Old ReplicaSets retained for rollback (set null to fall back to the Kubernetes default of 10)
 revisionHistoryLimit: 3
 
+workload:
+  # -- Workload kind: Deployment or StatefulSet. Use StatefulSet with persistence when each replica
+  # needs its own volume that outlives the pod, e.g. a detail-file accounting buffer.
+  kind: Deployment
+  # -- StatefulSet only. Parallel starts and replaces pods without waiting for the previous ordinal to be Ready.
+  podManagementPolicy: Parallel
+
+persistence:
+  # -- Give every replica its own PersistentVolumeClaim. Requires workload.kind: StatefulSet.
+  enabled: false
+  # -- Mount path in the freeradius container. The default is the stock ${radacctdir}, where the detail module writes.
+  mountPath: /var/log/freeradius/radacct
+  # -- StorageClass for the claims (empty uses the cluster default)
+  storageClassName: ""
+  # -- Access modes of each claim
+  accessModes:
+    - ReadWriteOnce
+  # -- Size of each claim
+  size: 1Gi
+  # -- Annotations on each claim
+  annotations: {}
+  # -- StatefulSet persistentVolumeClaimRetentionPolicy (whenDeleted / whenScaled). Empty keeps the Kubernetes default, Retain.
+  retentionPolicy: {}
+
 # -- Override chart name
 nameOverride: ""
 # -- Override fully qualified app name
