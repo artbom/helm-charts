@@ -29,7 +29,8 @@ Designed for AWS EKS with an NLB (Network Load Balancer) in IP target mode. Ship
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | workload.kind | string | `"Deployment"` | `Deployment` or `StatefulSet`. See [Per-Replica Persistence](#per-replica-persistence) |
-| workload.podManagementPolicy | string | `"Parallel"` | StatefulSet only. `Parallel` starts and replaces pods without waiting for the previous ordinal to be Ready |
+| podManagementPolicy | string | `"Parallel"` | StatefulSet only. `Parallel` creates and deletes pods at once when scaling; updates still replace one pod at a time |
+| minReadySeconds | int | `null` | Seconds a new pod must stay Ready before the rollout moves on. Unset by default. See [Rolling Updates Behind an NLB](#rolling-updates-behind-an-nlb) |
 
 ### Persistence
 
@@ -37,8 +38,8 @@ Designed for AWS EKS with an NLB (Network Load Balancer) in IP target mode. Ship
 |-----|------|---------|-------------|
 | persistence.enabled | bool | `false` | Give every replica its own PersistentVolumeClaim. Requires `workload.kind: StatefulSet` |
 | persistence.mountPath | string | `"/var/log/freeradius/radacct"` | Mount path in the freeradius container. The default is the stock `${radacctdir}`, where the `detail` module writes |
-| persistence.storageClassName | string | `""` | StorageClass for the claims (empty uses the cluster default) |
-| persistence.accessModes | list | `["ReadWriteOnce"]` | Access modes of each claim |
+| persistence.storageClass | string | `""` | StorageClass of the claims. Empty uses the cluster default |
+| persistence.accessMode | string | `"ReadWriteOnce"` | Access mode of each claim |
 | persistence.size | string | `"1Gi"` | Size of each claim |
 | persistence.annotations | object | `{}` | Annotations on each claim |
 | persistence.retentionPolicy | object | `{}` | StatefulSet `persistentVolumeClaimRetentionPolicy` (`whenDeleted` / `whenScaled`). Empty keeps the Kubernetes default, `Retain` |
@@ -260,27 +261,55 @@ workload:
 
 persistence:
   enabled: true
-  storageClassName: gp3
+  storageClass: gp3
   size: 2Gi
 ```
 
 This also creates a headless Service `<fullname>-headless`, which the StatefulSet requires. The
-RADIUS Service, PDB and NetworkPolicy select the same pods as before.
+RADIUS Service, PDB and NetworkPolicy select the same pods as before. The StatefulSet name
+(`<fullname>`) must be at most 52 characters; the chart refuses to render a longer one.
 
 Things to know before switching:
 
 - **Switching kind replaces every pod at once.** Helm deletes the Deployment and creates the
   StatefulSet in the same upgrade, so RADIUS (auth included) is down until the new pods are Ready.
-  Plan it for a quiet window.
-- **Some fields are immutable.** Kubernetes refuses changes to `volumeClaimTemplates`,
-  `serviceName` and `podManagementPolicy` on an existing StatefulSet. To change `persistence.size`
-  or `storageClassName`, delete the StatefulSet with `--cascade=orphan` and upgrade again; the pods
-  and claims stay.
+  Plan it for a quiet window. Switching back, or a `helm rollback` to a Deployment revision, leaves
+  the claims behind with any backlog the pods had not replayed yet.
+- **Writes need `fsGroup`.** FreeRADIUS writes as `freerad` (UID/GID 101), and a fresh EBS volume
+  is owned by root. The default `podSecurityContext.fsGroup: 101` makes the volume group-writable;
+  keep it if you override `podSecurityContext`, and consider `fsGroupChangePolicy: OnRootMismatch`
+  so a large volume is not re-chowned on every start.
+- **The claim template is immutable.** Kubernetes refuses changes to `volumeClaimTemplates`,
+  `serviceName` and `podManagementPolicy` on an existing StatefulSet. To grow the volumes, patch
+  each PVC (`kubectl patch pvc data-<fullname>-N -p '{"spec":{"resources":{"requests":{"storage":"4Gi"}}}}'`,
+  the StorageClass must allow expansion), then delete the StatefulSet with `--cascade=orphan` and
+  upgrade with the new `persistence.size`, so new ordinals get the same size; the pods are then
+  replaced one at a time. Existing claims never
+  pick up a new template; a new `storageClass` needs new claims.
 - **EBS volumes are zonal.** A pod stays in the zone of its volume. Use a StorageClass with
   `volumeBindingMode: WaitForFirstConsumer` so each volume is created where its pod is first
   scheduled, which keeps zone topology spread working.
+- **A pod on a dead node is not replaced.** Unlike a Deployment, the StatefulSet waits until the
+  node object is deleted or tainted `node.kubernetes.io/out-of-service`, so the replica stays down
+  until then. Run at least two replicas.
 - **Scaling down keeps the claims.** With the default `Retain` policy, the claim of a removed
   ordinal stays, and its backlog is replayed only when that ordinal comes back.
+
+---
+
+## Rolling Updates Behind an NLB
+
+A StatefulSet cannot surge: it deletes a pod, waits for its replacement to be Ready, then moves to
+the next. With two replicas only one pod serves during an update, and the old one is deleted the
+moment the new one reports Ready. In NLB IP mode the new pod IP is not a healthy target yet at that
+moment, so RADIUS can drop for the length of the target registration.
+
+Label the namespace `elbv2.k8s.aws/pod-readiness-gate-inject: enabled`, so that the AWS Load
+Balancer Controller holds a new pod's readiness until its NLB target is healthy. Without the
+controller's readiness gate, set `minReadySeconds` to at least the NLB health check interval times
+its healthy threshold. A pod counts as unavailable until it has been Ready for `minReadySeconds`, so an
+upgrade started sooner after the previous one can replace both pods at once. A Deployment surges a new pod before removing an old one, but the same
+readiness gate also keeps its rollout from outrunning the NLB.
 
 ----------------------------------------------
 Autogenerated from chart metadata using [helm-docs v1.14.2](https://github.com/norwoodj/helm-docs/releases/v1.14.2)

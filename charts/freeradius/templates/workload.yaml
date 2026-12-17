@@ -5,6 +5,9 @@
 {{- if and .Values.persistence.enabled (not $statefulSet) }}
 {{- fail "persistence.enabled requires workload.kind: StatefulSet, so that every replica gets its own volume" }}
 {{- end }}
+{{- if and $statefulSet (gt (len (include "freeradius.fullname" .)) 52) }}
+{{- fail (printf "the StatefulSet name %q is longer than 52 characters, so its pods cannot be created (their controller-revision-hash label <name>-<hash> must fit 63): shorten the release name or set fullnameOverride" (include "freeradius.fullname" .)) }}
+{{- end }}
 apiVersion: apps/v1
 kind: {{ .Values.workload.kind }}
 metadata:
@@ -14,13 +17,16 @@ metadata:
 spec:
   {{- if $statefulSet }}
   serviceName: {{ include "freeradius.headlessServiceName" . }}
-  podManagementPolicy: {{ .Values.workload.podManagementPolicy }}
+  podManagementPolicy: {{ .Values.podManagementPolicy }}
   {{- with .Values.persistence.retentionPolicy }}
   persistentVolumeClaimRetentionPolicy:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   {{- end }}
   replicas: {{ .Values.replicaCount }}
+  {{- if not (kindIs "invalid" .Values.minReadySeconds) }}
+  minReadySeconds: {{ .Values.minReadySeconds }}
+  {{- end }}
   {{- if not (kindIs "invalid" .Values.revisionHistoryLimit) }}
   revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
   {{- end }}
@@ -200,8 +206,8 @@ spec:
         {{- end }}
       spec:
         accessModes:
-          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
-        {{- with .Values.persistence.storageClassName }}
+          - {{ .Values.persistence.accessMode }}
+        {{- with .Values.persistence.storageClass }}
         storageClassName: {{ . }}
         {{- end }}
         resources:
